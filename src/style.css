@@ -12,6 +12,7 @@
 .mast{display:flex;align-items:center;justify-content:flex-start;column-gap:12px;min-height:64px}
 main{width:min(100%,660px);margin:clamp(40px,8.4vh,86px) auto 0}.mast+main{margin-top:24px}
 h1{font-size:clamp(29px,5vw,42px);line-height:1.3;letter-spacing:-.045em;font-weight:560;overflow-wrap:anywhere}h1:focus{outline:none}
+.editor-title{margin:24px 0 0;font-size:clamp(18px,3vw,22px);line-height:1.4;font-weight:500;color:var(--fg)}.editor-title+label+textarea{margin-top:12px}
 .heading-line,.meter-title,.fieldinfo,.actions{display:flex;align-items:center;gap:12px;justify-content:space-between}.counter,.fieldinfo,.meter-title,.note,.privacy{color:var(--sub)}.counter,.fieldinfo,.meter-title strong{font-variant-numeric:tabular-nums}.counter{font-size:.88rem;white-space:nowrap}
 textarea{display:block;min-height:clamp(220px,32vh,360px);width:100%;border-radius:8px;border:1px solid var(--line);margin:28px 0 8px;background:var(--bg);color:var(--fg);padding:18px;resize:vertical;line-height:1.8;font-size:1rem}textarea::placeholder{color:var(--sub)}
 .fieldinfo{font-size:.8rem;line-height:1.65;align-items:baseline}.fieldinfo span:last-child{white-space:nowrap}

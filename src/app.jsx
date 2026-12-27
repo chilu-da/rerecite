@@ -49,7 +49,7 @@ function App(){
   {s.view!=='edit'&&<header className="mast"><Button variant="ghost" className="topbtn" onClick={s.view==='check'?review:edit}><CaretLeft aria-hidden/>{s.view==='check'?'一文を見直す':'原稿に戻る'}</Button></header>}
   <main>
   {s.view==='edit'&&<>
-   {heading('原稿')}<label className="sr-only" htmlFor="script">覚える原稿</label>
+   {heading('ReRecite')}<h2 className="editor-title">原稿</h2><label className="sr-only" htmlFor="script">覚える原稿</label>
    <textarea id="script" placeholder="覚えたい文章を入力" value={s.text} onChange={e=>send({type:'text',text:e.target.value})} spellCheck={false} aria-describedby="split-hint"/>
    <div className="fieldinfo"><span id="split-hint">句点または改行で一文に区切ります。</span><span>{parts.length}文</span></div>
    {!cacheError&&<p className="draft-note">原稿はこの端末に保存されます。</p>}
