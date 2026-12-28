@@ -4,3 +4,6 @@
   Permissions-Policy: microphone=(self), camera=(), geolocation=()
   Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'none'
   Cache-Control: no-cache
+
+/favicon.ico
+  Content-Type: image/x-icon
