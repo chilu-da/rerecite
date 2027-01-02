@@ -247,7 +247,7 @@ test('iOS Home Screen errors distinguish denied mic, uncertain startup, service 
   ['service-not-allowed','denied',/音声認識サービス/,true],
   ['audio-capture','granted',/マイクを使用できません/,false],
   ['network','granted',/接続できませんでした/,true],
-  ['no-speech','granted',/聞き取れませんでした/,false],
+  ['no-speech','granted',/聞き取れませんでした/,true],
   ['aborted','granted',/中断されました/,true],
  ]) {
   const h=make();let captures=0;
@@ -290,4 +290,24 @@ test('known granted Home Screen startup recovers from a silent hang, but actual 
  h.env.navigator={userAgent:safariUA,standalone:true,permissions:{query:()=>new Promise(r=>resolve=r)}};
  const {stop,errors}=diagnosticRun(h);stop();resolve({state:'granted'});await settle();h.tick(21000);
  assert.equal(errors.length,0);assert.equal(h.queue.size,0);
+});
+
+test('Home Screen no-input callback and silent post-start timeout offer Safari recovery only in Home Screen',()=>{
+ for(const [device,recovery] of [
+  [{userAgent:safariUA,standalone:true},true],
+  [{userAgent:safariUA,standalone:false},false],
+  [{userAgent:'Mozilla/5.0 (iPhone) CriOS/150 Mobile Safari/604.1'},false],
+  [{userAgent:'Chrome/150'},false],
+ ]) for(const signal of ['callback','timeout']) {
+  const h=make();h.env.navigator=device;const {errors}=diagnosticRun(h);h.run().onstart();
+  const stale=h.run().onresult;
+  if(signal==='callback')h.run().onerror({error:'no-speech'});
+  else {h.tick(17999);assert.equal(errors.length,0);h.tick(1);}
+  assert.equal(errors.length,1);assert.equal(errors[0].browserFallback,recovery);
+  assert.match(errors[0].message,/聞き取れませんでした/);
+  if(recovery)assert.doesNotMatch(errors[0].message,/マイクを確認/);
+  else assert.match(errors[0].message,/マイクを確認/);
+  stale({results:[h.row('春です。')]});assert.equal(errors.length,1);
+  assert.equal(h.run().abortCount,1);assert.equal(h.queue.size,0);
+ }
 });

@@ -95,11 +95,16 @@ function accessMessage(code, state, env) {
 
 function diagnostic(code, env, state = 'unknown') {
   const access = code === 'not-allowed' || code === 'service-not-allowed';
-  const browserFallback = alternateBrowser(env) && (
+  // An iOS Home Screen recognition service can start, then supply no speech
+  // events at all. Offer a Safari recovery path without claiming its cause.
+  const homeNoSpeech = code === 'no-speech' && isAppleHomeScreen(env);
+  const browserFallback = homeNoSpeech || (alternateBrowser(env) && (
     code === 'service-not-allowed' || (code === 'not-allowed' && state !== 'denied') ||
     ['unsupported','insecure','startTimeout','network','noResult','interrupted'].includes(code)
-  );
-  return [access ? accessMessage(code, state, env) : messages[code], {browserFallback}];
+  ));
+  const message = access ? accessMessage(code, state, env) :
+    homeNoSpeech ? '音声を聞き取れませんでした。もう一度お試しください。' : messages[code];
+  return [message, {browserFallback}];
 }
 function exceptionCode(error, fallback) {
   switch (error?.name) {
