@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {normalizeSpeech, splitSentences, startRecognition, supported, SILENCE_MS} from '../src/speech.js';
+import {normalizeSpeech, splitSentences, startRecognition, supported, SILENCE_MS, appleMobile, isAppleHomeScreen} from '../src/speech.js';
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 function make() {
@@ -176,4 +176,138 @@ test('sync NotAllowedError after a granted mic is a speech error, not a denied m
  const h=make();h.env.navigator={permissions:{query:async()=>({state:'granted'})}};
  h.env.SpeechRecognition.prototype.start=function(){throw Object.assign(new Error(),{name:'NotAllowedError'});};
  h.start();await settle();assert.match(h.events.at(-1).error,/マイクは許可されています/);
+});
+
+test('transcript follows raw top alternatives, including replacement and withdrawal of interim rows',()=>{
+ const h=make(), texts=[]; let passed=false;
+ const stop=startRecognition({target:'あさです。次です。',onTranscript:t=>texts.push(t),onComplete:()=>{passed=true}},h.env);
+ h.run().onstart();
+ const fin=h.row(['アサ。','あさ']);
+ h.results(fin,h.row(['ﾊ','別'],false));
+ assert.equal(texts.at(-1),'アサ。ﾊ');
+ h.results(fin,h.row(' です。',false)); assert.equal(texts.at(-1),'アサ。 です。');
+ h.run().onresult({resultIndex:1,results:[fin]}); assert.equal(texts.at(-1),'アサ。');
+ h.results(fin, h.row('です。'),h.row('次です。',false));
+ assert.equal(texts.at(-1),'アサ。です。次です。'); assert.equal(passed,false);
+ h.results(fin, h.row('です。'),h.row('次です。'));
+ assert.equal(texts.at(-1),'アサ。です。次です。'); assert.equal(passed,true); stop();
+});
+test('recognizer re-connect keeps final prefix once, ignores results from retired runs',()=>{
+ const h=make(), texts=[];
+ const stop=startRecognition({target:'春です。次です。',onTranscript:t=>texts.push(t)},h.env);
+ h.run().onstart(); h.results(h.row('春です。'));
+ const stale=h.run().onresult; h.run().onend(); h.tick(1); h.run().onstart();
+ h.results(h.row('ツギ',false)); assert.equal(texts.at(-1),'春です。ツギ');
+ const n=texts.length; stale({results:[h.row('誤り')]}); assert.equal(texts.length,n);
+ h.results(h.row('次です。')); assert.equal(texts.at(-1),'春です。次です。'); stop();
+});
+test('final-only mismatch is visible before failure callback, without substituting the script',()=>{
+ const h=make(), order=[];
+ const stop=startRecognition({target:'春です。',onTranscript:t=>order.push(t),onFail:r=>order.push(r)},h.env);
+ h.run().onstart(); h.results(h.row('夏です！'));
+ assert.deepEqual(order.slice(-2),['夏です！','mismatch']); stop();
+});
+
+
+const safariUA='Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1';
+function diagnosticRun(h) {
+ const errors=[];
+ const stop=startRecognition({target:'春です。',onError:(message,details)=>errors.push({message,...details})},h.env);
+ return {stop,errors};
+}
+test('identifies iPhone and iPad Home Screen modes without declaring working native APIs unavailable',()=>{
+ assert.equal(isAppleHomeScreen({navigator:{userAgent:safariUA,standalone:true}}),true);
+ assert.equal(isAppleHomeScreen({navigator:{userAgent:'Macintosh',platform:'MacIntel',maxTouchPoints:5},matchMedia:q=>({matches:q==='(display-mode: standalone)'})}),true);
+ assert.equal(appleMobile({navigator:{platform:'MacIntel',maxTouchPoints:1,userAgent:'Macintosh'}}),false);
+ assert.equal(isAppleHomeScreen({navigator:{userAgent:'Android',standalone:true}}),false);
+ assert.equal(isAppleHomeScreen({navigator:{userAgent:safariUA,standalone:false}}),false);
+ const h=make(); h.env.navigator={userAgent:safariUA,standalone:true};
+ h.start('春です。');h.run().onstart();h.results(h.row('春です。'));
+ assert.deepEqual(h.events,['ready',100,'complete']);
+});
+test('missing native API and insecure page are distinguishable; only alternate iOS contexts get fallback',async()=>{
+ for(const [device,secure,recovery] of [
+  [{userAgent:safariUA,standalone:true},true,true],
+  [{userAgent:safariUA,standalone:false},true,false],
+  [{userAgent:safariUA,standalone:true},false,true],
+  [{userAgent:'Mozilla/5.0 (iPhone) CriOS/150 Mobile Safari/604.1'},true,true],
+  [{userAgent:'Android'},true,false],
+ ]) {
+  const h=make();h.env.navigator=device;h.env.isSecureContext=secure; delete h.env.SpeechRecognition;
+  const {errors}=diagnosticRun(h);await settle();
+  assert.equal(errors.length,1);assert.equal(errors[0].browserFallback,recovery);
+  assert.match(errors[0].message, secure?/使えません/:/HTTPS/);assert.equal(h.instances.length,0);
+ }
+});
+test('iOS Home Screen errors distinguish denied mic, uncertain startup, service refusal and interruptions',async()=>{
+ for(const [code,state,expected,recovery] of [
+  ['not-allowed','denied',/アクセスがブロック/,false],
+  ['not-allowed','granted',/マイクは許可されています/,true],
+  ['not-allowed','prompt',/開始できませんでした/,true],
+  ['service-not-allowed','denied',/音声認識サービス/,true],
+  ['audio-capture','granted',/マイクを使用できません/,false],
+  ['network','granted',/接続できませんでした/,true],
+  ['no-speech','granted',/聞き取れませんでした/,true],
+  ['aborted','granted',/中断されました/,true],
+ ]) {
+  const h=make();let captures=0;
+  h.env.navigator={userAgent:safariUA,standalone:true,permissions:{query:async()=>({state})},mediaDevices:{getUserMedia:()=>{captures++;}}};
+  h.env.AudioContext=class{};
+  const {errors}=diagnosticRun(h);h.run().onerror({error:code});await settle();
+  assert.equal(errors.length,1);assert.match(errors[0].message,expected);assert.equal(errors[0].browserFallback,recovery);
+  assert.equal(captures,0);assert.equal(h.run().abortCount,1);assert.equal(h.queue.size,0);
+ }
+ const h=make();h.env.navigator={userAgent:safariUA,standalone:true};
+ const {errors}=diagnosticRun(h);h.env.document.visibilityState='hidden';h.handlers.get('visibilitychange')();
+ assert.match(errors[0].message,/非表示/);assert.equal(errors[0].browserFallback,false);
+});
+test('native startup exceptions distinguish a microphone device failure from unsupported API and an aborted start',async()=>{
+ for(const [name,expected,recovery] of [
+  ['NotReadableError',/マイクを使用できません/,false],['NotFoundError',/マイクを使用できません/,false],
+  ['NotSupportedError',/使えません/,true],['AbortError',/中断されました/,true],
+ ]) {
+  const h=make();h.env.navigator={userAgent:safariUA,standalone:true};
+  h.env.SpeechRecognition.prototype.start=function(){throw Object.assign(new Error(),{name});};
+  const {errors}=diagnosticRun(h);await settle();
+  assert.match(errors[0].message,expected);assert.equal(errors[0].browserFallback,recovery);
+  assert.equal(h.run().abortCount,1);
+ }
+ const h=make();h.env.navigator={userAgent:safariUA,standalone:true};
+ const {errors}=diagnosticRun(h);h.run().onend();
+ assert.match(errors[0].message,/開始できませんでした/);assert.equal(errors[0].browserFallback,true);
+});
+test('known granted Home Screen startup recovers from a silent hang, but actual permission prompts have no watchdog',async()=>{
+ for(const state of ['granted','prompt','unknown']) {
+  const h=make();h.env.navigator={userAgent:safariUA,standalone:true,permissions:{query:async()=>({state})}};
+  const {errors,stop}=diagnosticRun(h);await settle();h.tick(21000);
+  if(state==='granted') {
+   assert.equal(errors.length,1);assert.match(errors[0].message,/開始できませんでした/);assert.equal(errors[0].browserFallback,true);
+   assert.equal(h.run().abortCount,1);
+  }else assert.equal(errors.length,0);
+  stop();assert.equal(h.queue.size,0);
+ }
+ const h=make();let resolve;
+ h.env.navigator={userAgent:safariUA,standalone:true,permissions:{query:()=>new Promise(r=>resolve=r)}};
+ const {stop,errors}=diagnosticRun(h);stop();resolve({state:'granted'});await settle();h.tick(21000);
+ assert.equal(errors.length,0);assert.equal(h.queue.size,0);
+});
+
+test('Home Screen no-input callback and silent post-start timeout offer Safari recovery only in Home Screen',()=>{
+ for(const [device,recovery] of [
+  [{userAgent:safariUA,standalone:true},true],
+  [{userAgent:safariUA,standalone:false},false],
+  [{userAgent:'Mozilla/5.0 (iPhone) CriOS/150 Mobile Safari/604.1'},false],
+  [{userAgent:'Chrome/150'},false],
+ ]) for(const signal of ['callback','timeout']) {
+  const h=make();h.env.navigator=device;const {errors}=diagnosticRun(h);h.run().onstart();
+  const stale=h.run().onresult;
+  if(signal==='callback')h.run().onerror({error:'no-speech'});
+  else {h.tick(17999);assert.equal(errors.length,0);h.tick(1);}
+  assert.equal(errors.length,1);assert.equal(errors[0].browserFallback,recovery);
+  assert.match(errors[0].message,/聞き取れませんでした/);
+  if(recovery)assert.doesNotMatch(errors[0].message,/マイクを確認/);
+  else assert.match(errors[0].message,/マイクを確認/);
+  stale({results:[h.row('春です。')]});assert.equal(errors.length,1);
+  assert.equal(h.run().abortCount,1);assert.equal(h.queue.size,0);
+ }
 });

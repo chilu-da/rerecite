@@ -3,21 +3,44 @@ import {createRoot} from 'react-dom/client';
 import {CaretLeft, ArrowRight, Microphone, ArrowsClockwise, NotePencil, CheckCircle} from '@phosphor-icons/react';
 import {Button} from './components/ui/button';
 import {fresh,reducer} from './practice';
-import {supported,splitSentences,startRecognition} from './speech';
+import {appleMobile,splitSentences,startRecognition} from './speech';
 import {normalizeDocument} from './text.js';
 
 // Keep the original storage key for existing drafts at the legacy domains.
 const storeKey='ankimaru.draft.v1';
 function readDraft(){try{return localStorage.getItem(storeKey)||''}catch{return ''}}
+function Transcript({text,previous=false}){
+ return <section className="transcript" aria-label={previous?'直前の文字起こし':'文字起こし'}><h2>{previous?'直前の文字起こし':'文字起こし'}</h2><p lang="ja">{text}</p></section>
+}
+function BrowserFallback({draft}){
+ const [state,setState]=useState('idle'), field=useRef(null);
+ useEffect(()=>{if(state==='select'){field.current?.focus();field.current?.select()}},[state]);
+ async function copy(){
+  try{await navigator.clipboard.writeText(draft);setState('copied')}catch{setState('select')}
+ }
+ return <aside className="handoff"><p>Safariで <bdi>rerecite.chilu.dev</bdi> を開いてください。原稿が表示されない場合は、コピーして貼り付けられます。</p>
+ <Button variant="outline" onClick={copy}>{state==='copied'?'コピーしました':'原稿をコピー'}</Button>
+ {state==='select'&&<textarea ref={field} aria-label="コピーする原稿" readOnly value={draft}/>}</aside>
+}
+// The native recognizer and HTML media playback can interrupt each other on
+// iOS. Use the original local sound with Web Audio (no microphone input).
+function appleBell(){
+ const Ctx=window.AudioContext||window.webkitAudioContext;if(!Ctx)return null;
+ try{
+  const ctx=new Ctx(), resumed=ctx.resume().catch(()=>{});let sample=null,playing=null,stopped=false;
+  void fetch('/sounds/error.wav').then(r=>{if(!r.ok)throw Error();return r.arrayBuffer()}).then(b=>ctx.decodeAudioData(b)).then(b=>{sample=b}).catch(()=>{});
+  return {play(){if(!sample||stopped||ctx.state!=='running')return;const src=ctx.createBufferSource();src.buffer=sample;src.connect(ctx.destination);playing=src;src.onended=()=>{if(playing===src)playing=null;src.disconnect()};src.start()},stop(){try{playing?.stop()}catch{}},dispose(){stopped=true;void resumed.then(()=>ctx.close()).catch(()=>{})}};
+ }catch{return null}
+}
 function App(){
  const [s,send]=useReducer(reducer,undefined,()=>fresh(readDraft()));
  const [cacheError,setCacheError]=useState(false);
- const dispose=useRef(null),token=useRef(0),audio=useRef(null),title=useRef(null),first=useRef(true);
+ const dispose=useRef(null),token=useRef(0),audio=useRef(null),appleSound=useRef(null),title=useRef(null),first=useRef(true);
  const parts=React.useMemo(()=>splitSentences(normalizeDocument(s.text)),[s.text]);
  useEffect(()=>{try{if(s.text)localStorage.setItem(storeKey,s.text);else localStorage.removeItem(storeKey);setCacheError(false)}catch{setCacheError(true)}},[s.text]);
  useEffect(()=>{if(first.current){first.current=false;return}title.current?.focus({preventScroll:true});window.scrollTo(0,0)},[s.view,s.stage]);
  const stop=()=>{token.current+=1;const d=dispose.current;dispose.current=null;d?.()};
- useEffect(()=>()=>{token.current++;dispose.current?.()},[]);
+ useEffect(()=>()=>{token.current++;dispose.current?.();appleSound.current?.dispose()},[]);
  function quietStop(){if(dispose.current){const id=token.current;stop();send({type:'problem',attempt:id,message:'練習を中断しました。再開すると最初の一文から読み直します。'})}}
  useEffect(()=>{const hidden=()=>{if(document.hidden)quietStop()};document.addEventListener('visibilitychange',hidden);window.addEventListener('pagehide',quietStop);return()=>{document.removeEventListener('visibilitychange',hidden);window.removeEventListener('pagehide',quietStop)}},[]);
  function edit(){stop();send({type:'edit'})}
@@ -25,21 +48,22 @@ function App(){
  function beginStudy(){
   // Activate the existing miss sound on the earlier study gesture, never
   // play/pause a media element while asking WebKit to start recognition.
-  if(!audio.current){
+  if(appleMobile(window)){
+   if(!appleSound.current)appleSound.current=appleBell();
+  }else if(!audio.current){
    const bell=new Audio('/sounds/error.wav');audio.current=bell;bell.preload='auto';bell.muted=true;
    try{bell.play()?.then(()=>{if(bell.muted){bell.pause();bell.currentTime=0;bell.muted=false}}).catch(()=>{bell.muted=false})}catch{bell.muted=false}
   }
   send({type:'prepare',sentences:parts});
  }
  function practice(){
-  stop();const attempt=token.current;
+  stop();appleSound.current?.stop();const attempt=token.current;
   const started=(type,x={})=>{if(token.current===attempt)send({type,attempt,...x})};
   const finish=(fn)=>{if(token.current!==attempt)return;fn();stop()};
   const bell=audio.current;
   send({type:'check',attempt});
-  if(!supported()){started('problem',{message:'このブラウザーでは音声認識を使えません。音声認識に対応したブラウザーで開いてください。'});return}
   try{
-   const clean=startRecognition({target:s.sentences.slice(0,s.stage+1).join(''),onReady:()=>started('ready'),onProgress:percent=>started('progress',{percent}),onFail:reason=>finish(()=>{started('fail',{reason});try{bell.muted=false;bell.currentTime=0;bell.play()?.catch(()=>{})}catch{}}),onError:message=>finish(()=>started('problem',{message})),onComplete:()=>finish(()=>started('passed'))});
+   const clean=startRecognition({target:s.sentences.slice(0,s.stage+1).join(''),onReady:()=>started('ready'),onTranscript:text=>started('transcript',{text}),onProgress:percent=>started('progress',{percent}),onFail:reason=>finish(()=>{started('fail',{reason});appleSound.current?.play();if(bell)try{bell.muted=false;bell.currentTime=0;bell.play()?.catch(()=>{})}catch{}}),onError:(message,details)=>finish(()=>started('problem',{message,browserFallback:details?.browserFallback})),onComplete:()=>finish(()=>started('passed'))});
    if(token.current===attempt)dispose.current=clean;else clean?.();
   }catch{finish(()=>started('problem',{message:'音声認識を開始できませんでした。マイクを確認して、もう一度お試しください。'}))}
  }
@@ -69,6 +93,7 @@ function App(){
    <div className="meter"><div className="meter-title"><span id="meterlabel">今回の範囲の達成率</span><strong>{s.percent}<small>%</small></strong></div>
    <progress aria-labelledby="meterlabel" value={s.percent} max="100">{s.percent}%</progress></div>
    <p className={'status '+(s.active==='failed'?'failure':'')} role="status" aria-live="polite">{s.message||(s.active==='starting'?'音声認識を開始しています。':'聞き取り中です。最初の一文から読んでください。')}</p>
+   {s.browserFallback&&<BrowserFallback draft={s.text}/>}
    {active?<Button variant="outline" onClick={quietStop}>中断する</Button>:<div className="actions"><Button onClick={practice}><ArrowsClockwise aria-hidden/>最初から読み直す</Button></div>}
   </>}
   {s.view==='done'&&<>
@@ -76,6 +101,8 @@ function App(){
    <div className="meter"><div className="meter-title"><span id="total">全{s.sentences.length}文の達成率</span><strong>100<small>%</small></strong></div><progress aria-labelledby="total" max="100" value="100">100%</progress></div>
    <div className="actions"><Button onClick={()=>send({type:'prepare',sentences:s.sentences})}><ArrowsClockwise aria-hidden/>もう一度覚える</Button><Button variant="ghost" onClick={edit}><NotePencil aria-hidden/>原稿を編集</Button></div>
   </>}
+  {s.view==='check'&&(active||s.transcript)&&<Transcript text={s.transcript}/>}
+  {(s.view==='learn'||s.view==='done')&&s.transcript&&<Transcript previous text={s.transcript}/>}
   </main></div>
 }
 createRoot(document.getElementById('app')).render(<App/>);
