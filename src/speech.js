@@ -50,14 +50,32 @@ const messages = {
   'no-speech':'音声を聞き取れませんでした。マイクを確認して、もう一度お試しください。',
   noResult:'音声認識の結果を受け取れませんでした。もう一度お試しください。',
   interrupted:'音声認識が中断されました。もう一度お試しください。',
-  unsupported:'このブラウザーでは音声認識を使えません。対応するブラウザーで開いてください。',
+  unsupported:'この環境では音声認識を使えません。対応するブラウザーで開いてください。',
+  insecure:'音声認識にはHTTPSでの接続が必要です。',
+  startTimeout:'音声認識を開始できませんでした。もう一度お試しください。',
+  emptyInput:'読み上げる文章を入力してください。',
   hidden:'画面が非表示になったため、マイクを停止しました。',
 };
 
-function appleMobile(env) {
+export function appleMobile(env = globalThis) {
   const n = env.navigator;
   return /iPhone|iPad|iPod/.test(n?.userAgent || '') ||
     (n?.platform === 'MacIntel' && n?.maxTouchPoints > 1);
+}
+
+export function isAppleHomeScreen(env = globalThis) {
+  if (!appleMobile(env)) return false;
+  return env.navigator?.standalone === true ||
+    env.matchMedia?.('(display-mode: standalone)')?.matches === true;
+}
+
+// A Safari-like user agent does not rule out an installed Home Screen web app.
+// Only offer the alternate-browser recovery when there actually is one to try.
+function alternateBrowser(env) {
+  if (!appleMobile(env)) return false;
+  const ua = env.navigator?.userAgent || '';
+  return isAppleHomeScreen(env) || /CriOS|FxiOS|EdgiOS|OPiOS|DuckDuckGo|GSA\//.test(ua) ||
+    !(/Version\//.test(ua) && /Safari\//.test(ua));
 }
 
 // A speech recognition error is not a microphone permission result. Querying the
@@ -69,10 +87,29 @@ async function micPermission(env) {
 function accessMessage(code, state, env) {
   if (code === 'not-allowed' && state === 'denied')
     return 'マイクへのアクセスがブロックされています。ブラウザーのこのサイトの設定で許可してください。';
-  const help = appleMobile(env) ? 'Safariで開き、iPhone・iPadの設定でSiriまたは音声入力が使えるか確認してください。' : 'ブラウザーの音声認識の設定を確認してください。';
+  const help = appleMobile(env) ? 'iPhone・iPadの設定でSiriまたは音声入力が使えるか確認してください。' : 'ブラウザーの音声認識の設定を確認してください。';
   if (code === 'service-not-allowed') return messages[code] + help;
   if (state === 'granted') return 'マイクは許可されていますが、音声認識を開始できませんでした。' + help;
   return '音声認識を開始できませんでした。' + (appleMobile(env) ? 'このサイトのマイク設定を確認してください。許可済みの場合は、' + help : 'このサイトのマイク設定とブラウザーの音声認識の設定を確認してください。');
+}
+
+function diagnostic(code, env, state = 'unknown') {
+  const access = code === 'not-allowed' || code === 'service-not-allowed';
+  const browserFallback = alternateBrowser(env) && (
+    code === 'service-not-allowed' || (code === 'not-allowed' && state !== 'denied') ||
+    ['unsupported','insecure','startTimeout','network','noResult','interrupted'].includes(code)
+  );
+  return [access ? accessMessage(code, state, env) : messages[code], {browserFallback}];
+}
+function exceptionCode(error, fallback) {
+  switch (error?.name) {
+    case 'NotAllowedError': case 'SecurityError': return 'not-allowed';
+    case 'NotFoundError': case 'NotReadableError': case 'TrackStartError': return 'audio-capture';
+    case 'NotSupportedError': return 'unsupported';
+    case 'NetworkError': return 'network';
+    case 'AbortError': return 'interrupted';
+    default: return fallback;
+  }
 }
 
 // Keep all viable positions (not just the longest hypothesis) across alternatives.
@@ -91,7 +128,7 @@ function advance(target, positions, alternatives) {
  * Returns an idempotent disposer. Optional second parameter injects a fake environment in tests.
  */
 export function startRecognition({
-  target, onReady = () => {}, onProgress = () => {}, onComplete = () => {},
+  target, onReady = () => {}, onProgress = () => {}, onComplete = () => {}, onTranscript = () => {},
   onFail = () => {}, onError = () => {},
 }, env = globalThis) {
   const wanted = normalizeSpeech(Array.isArray(target) ? target.join('') : target);
@@ -104,6 +141,7 @@ export function startRecognition({
   let alive = true, current = null, gap = null, flushing = false, meterTimer, startTimer,
     flushTimer, idleTimer, restartTimer, sampleTimer, stream, context, source, analyser, heardSpeech = false,
     ready = false, audioMeterLive = false, meterRequested = false, positions = new Set([0]), reported = 0;
+  let transcriptPrefix = '', lastTranscript = '';
   let evidence = 0; // number of nonempty, final segments already judged
   let silenceEvidence = 0; // evidence present when we stopped listening
   let unresolvedAtCut = false;
@@ -111,7 +149,7 @@ export function startRecognition({
   const seen = () => alive && !flushing;
   const doc = env.document;
   const changedVisibility = () => {
-    if (doc?.visibilityState === 'hidden') error(messages.hidden);
+    if (doc?.visibilityState === 'hidden') error('hidden');
   };
   function dispose() {
     if (!alive) return;
@@ -127,17 +165,22 @@ export function startRecognition({
     stream?.getTracks().forEach(t => t.stop());
     try { context?.close()?.catch?.(() => {}); } catch {}
   }
-  function error(message) { if (alive) { dispose(); onError(message); } }
+  function error(code) { if (alive) { dispose(); onError(...diagnostic(code, env)); } }
+  function exception(e, fallback) {
+    const code = exceptionCode(e, fallback);
+    if (code === 'not-allowed') accessError(code);
+    else error(code);
+  }
   function accessError(code) {
     if (!alive) return;
     // Stop capture now. Only the explanation is asynchronous; onend and late
     // permission replies must not overwrite the result of a later attempt.
     dispose();
-    if (code === 'service-not-allowed') { onError(accessMessage(code, 'unknown', env)); return; }
+    if (code === 'service-not-allowed') { onError(...diagnostic(code, env)); return; }
     let done = false;
     const report = state => {
       if (done || cancelled) return;
-      done = true; cancel(diagnoseTimer); onError(accessMessage(code, state, env));
+      done = true; cancel(diagnoseTimer); onError(...diagnostic(code, env, state));
     };
     if (!env.navigator?.permissions?.query) { report('unknown'); return; }
     diagnoseTimer = later(() => report('unknown'), 600);
@@ -155,7 +198,7 @@ export function startRecognition({
   }
   function concludeCut() {
     // Lack of a final result is an engine failure, not evidence of an incorrect answer.
-    if (!evidence || (unresolvedAtCut && evidence === silenceEvidence)) error(messages.noResult);
+    if (!evidence || (unresolvedAtCut && evidence === silenceEvidence)) error('noResult');
     else fail('silence');
   }
   function cut() {
@@ -168,8 +211,8 @@ export function startRecognition({
     // result still succeeds, even if service latency exceeded the silence threshold.
     if (!current) { concludeCut(); return; }
     try { current.rec.stop(); }
-    catch { error(messages.interrupted); return; }
-    if (alive) flushTimer = later(() => error(messages.noResult), FLUSH_LIMIT);
+    catch { error('interrupted'); return; }
+    if (alive) flushTimer = later(() => error('noResult'), FLUSH_LIMIT);
   }
   function pollGap() {
     if (!seen()) return;
@@ -235,7 +278,7 @@ export function startRecognition({
     if (!seen()) return;
     let rec;
     try { rec = new create(); }
-    catch { error(messages.unsupported); return; }
+    catch (e) { exception(e, 'unsupported'); return; }
     const run = {rec, finalCount:0, pending:false, localFinal:false};
     current = run;
     const active = () => alive && current === run;
@@ -246,7 +289,7 @@ export function startRecognition({
       if (!ready) {
         ready = true; onReady();
         if (!alive) return;
-        idleTimer = later(() => { if (!heardSpeech) error(messages['no-speech']); }, EMPTY_LIMIT);
+        idleTimer = later(() => { if (!heardSpeech) error('no-speech'); }, EMPTY_LIMIT);
         void prepareMeter();
         pollGap();
       }
@@ -254,18 +297,25 @@ export function startRecognition({
     rec.onspeechstart = () => { if (active()) voiced(); };
     rec.onspeechend = () => { if (active() && !audioMeterLive && !flushing) { heardSpeech = true; cancel(idleTimer); quiet(); } };
     rec.onsoundend = () => { if (active() && !audioMeterLive) quiet(); };
-    rec.onnomatch = () => { if (active()) error(messages.noResult); };
+    rec.onnomatch = () => { if (active()) error('noResult'); };
     rec.onerror = event => {
       if (!active()) return;
       if (['not-allowed','service-not-allowed'].includes(event.error)) { accessError(event.error); return; }
       if (event.error === 'no-speech' && flushing) { concludeCut(); return; }
-      error(messages[event.error] || messages.interrupted);
+      error(Object.prototype.hasOwnProperty.call(messages, event.error) ? event.error : 'interrupted');
     };
     rec.onresult = event => {
       if (!active()) return;
       let confirmedNow = false;
       run.pending = false;
       const rows = event.results;
+      // The service can rewrite or withdraw interim rows. Rebuild this session
+      // from raw first alternatives; the comparison form must never be displayed.
+      const text = transcriptPrefix + Array.from(rows, row => row[0]?.transcript ?? '').join('');
+      if (text !== lastTranscript) {
+        lastTranscript = text; onTranscript(text);
+        if (!active()) return;
+      }
       for (let i = run.finalCount; i < rows.length; i++) {
         const row = rows[i];
         if (!row.isFinal) { run.pending = true; break; }
@@ -288,29 +338,36 @@ export function startRecognition({
       if (flushing) { concludeCut(); return; }
       // 'end' means the service disconnected, not that the speaker paused. Some
       // mobile engines end after each segment even with continuous=true.
-      if (run.pending || (!run.localFinal && !evidence)) { error(messages.noResult); return; }
+      if (!ready && !evidence && !run.pending) { error('startTimeout'); return; }
+      if (run.pending || (!run.localFinal && !evidence)) { error('noResult'); return; }
       if (!run.localFinal) {
         if (gap != null) {
           if (now()-gap >= SILENCE_MS) cut();
           else restartTimer = later(cut, SILENCE_MS - (now()-gap));
-        } else error(messages.interrupted);
+        } else error('interrupted');
         return;
       }
       // Resume capture with a new recognizer, retaining verified prefix and silence clock.
+      transcriptPrefix = lastTranscript; // No pending interim rows on this path.
       restartTimer = later(listen, 0);
     };
     try {
-      // Initial OS/site consent can take as long as the user needs. Cancel is
-      // always available. Only a silently hung in-session restart has a timeout.
-      if (ready) startTimer = later(() => error(messages.interrupted), 20000);
+      // Initial OS/site consent can take as long as the user needs. Keep start()
+      // in this click, without requesting another capture stream. On iOS Home
+      // Screen, known-granted access also lets us recover from silent startup
+      // hangs without timing out an unanswered permission prompt.
+      if (ready) startTimer = later(() => error('interrupted'), 20000);
       rec.start();
-    } catch (e) {
-      if (e?.name === 'NotAllowedError' || e?.name === 'SecurityError') accessError('not-allowed');
-      else error(messages.interrupted);
-    }
+      if (!ready && active() && isAppleHomeScreen(env)) {
+        void micPermission(env).then(state => {
+          if (active() && !ready && state === 'granted')
+            startTimer = later(() => error('startTimeout'), 20000);
+        });
+      }
+    } catch (e) { exception(e, 'interrupted'); }
   }
   if (!wanted || !supported(env)) {
-    queueMicrotask(() => error(!wanted ? '読み上げる文章を入力してください。' : messages.unsupported));
+    queueMicrotask(() => error(!wanted ? 'emptyInput' : env.isSecureContext === false ? 'insecure' : 'unsupported'));
   } else {
     doc?.addEventListener?.('visibilitychange', changedVisibility);
     listen();
